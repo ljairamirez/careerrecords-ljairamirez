@@ -25,7 +25,7 @@ module.exports = async function handler(request, response) {
       const metadata = metadataFile ? JSON.parse(metadataFile.buffer.toString("utf8")) : {};
       response.setHeader("Content-Type", metadata.type || file.contentType);
       response.setHeader("Content-Disposition", `inline; filename="${safeFileName(metadata.name)}"`);
-      response.setHeader("Cache-Control", "private, max-age=3600");
+      response.setHeader("Cache-Control", "private, no-store");
       return response.status(200).send(file.buffer);
     }
 

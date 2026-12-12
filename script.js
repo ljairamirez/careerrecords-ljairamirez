@@ -33,17 +33,9 @@ const CORRECTED_IMPORTED_SESSION_DATES = {
   wb204: "2026-01-07"
 };
 
-const PERSONAL_VIEW_IDS = new Set([
-  "personal-sessions",
-  "personal-packages",
-  "personal-receipt",
-  "personal-students"
-]);
 const MANAGEMENT_VIEW_IDS = new Set(["management"]);
 
-const PERSONAL_ACCESS_STORAGE_KEY = "career-records-personal-unlocked";
 const MANAGEMENT_ACCESS_STORAGE_KEY = "career-records-management-unlocked";
-const PERSONAL_ACCESS_HASH = "682c32838fa9f46d2abc56c74ca4db4dfc1b179d2e13d0edae318524fd24d3d3";
 const MANAGEMENT_ACCESS_HASH = "d81c16dd903dd64d1880d5c1d396bff60f25740ee8bd420bc5975223efbfea5c";
 
 let currentActiveView = "dashboard";
@@ -1348,8 +1340,11 @@ async function initializeCloudSync() {
   renderCloudStatus();
 
   try {
-    const localStateAtStartup = state;
-    const response = await fetch(CLOUD_STATE_ENDPOINT, { headers: { Accept: "application/json" } });
+    const startupRevision = cloudSync.revision;
+    const response = await fetch(CLOUD_STATE_ENDPOINT, {
+      headers: { Accept: "application/json" },
+      cache: "no-store"
+    });
     if (!response.ok) throw new Error(await cloudResponseError(response, "Cloud sync failed"));
     const payload = await response.json();
     if (payload?.state) {
@@ -1357,8 +1352,9 @@ async function initializeCloudSync() {
       const remoteStateMigration = consumePendingStateMigration(remoteState);
       cloudSync.lastSavedAt = payload.updatedAt || "";
 
-      if (hadLocalStateAtStartup && localStateShouldWinCloud(localStateAtStartup, payload)) {
-        state = migrateState(localStateAtStartup);
+      if (cloudSync.revision !== startupRevision ||
+          (hadLocalStateAtStartup && localStateShouldWinCloud(state, payload))) {
+        state = migrateState(state);
         consumePendingStateMigration(state);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
         cloudSync.dirty = true;
@@ -1408,7 +1404,7 @@ function stateUpdatedAtValue(candidate) {
 
 function remotePayloadUpdatedAtValue(payload) {
   const wrapperValue = Date.parse(payload?.updatedAt || "");
-  return Math.max(Number.isFinite(wrapperValue) ? wrapperValue : 0, stateUpdatedAtValue(payload?.state));
+  return stateUpdatedAtValue(payload?.state) || (Number.isFinite(wrapperValue) ? wrapperValue : 0);
 }
 
 function localStateShouldWinCloud(localState, payload) {
@@ -1486,7 +1482,7 @@ async function syncCloudSave(force = false) {
     });
 
     if (!response.ok) {
-      throw new Error(`Cloud save failed: ${response.status}`);
+      throw new Error(await cloudResponseError(response, "Cloud save failed"));
     }
 
     const payload = await response.json();
@@ -1495,7 +1491,8 @@ async function syncCloudSave(force = false) {
     cloudSync.lastSavedRevision = revisionBeingSaved;
     cloudSync.dirty = cloudSync.revision > revisionBeingSaved;
   } catch (error) {
-    cloudSync.error = "Cloud save failed";
+    cloudSync.dirty = true;
+    cloudSync.error = error.message || "Cloud save failed";
     console.warn("Cloud save failed.", error);
   } finally {
     cloudSync.saving = false;
@@ -1585,12 +1582,23 @@ async function cloudResponseError(response, fallback) {
   }
 }
 
-function syncCloudNow() {
+async function syncCloudNow() {
   if (!cloudSync.enabled) {
     alert("Cloud Sync turns on automatically after this site is deployed on Vercel or Netlify.");
     return;
   }
-  syncCloudSave(true);
+  try {
+    await migrateLegacyRecordAttachments();
+    const failedAttachments = await syncPendingRecordAttachments();
+    await syncCloudSave(true);
+    if (failedAttachments) {
+      cloudSync.error = `${failedAttachments} attachment(s) still need uploading. Retry Sync from the browser holding those files`;
+      renderCloudStatus();
+    }
+  } catch (error) {
+    cloudSync.error = error.message || "Cloud sync failed";
+    renderCloudStatus();
+  }
 }
 
 function renderCloudStatus() {
@@ -1622,10 +1630,6 @@ function renderCloudStatus() {
     ? `Saved on ${hostingProviderName()} ${formatDateTime(cloudSync.lastSavedAt)}`
     : `Ready to save changes on ${hostingProviderName()}.`;
   button.textContent = "Sync Now";
-}
-
-function isPersonalUnlocked() {
-  return sessionStorage.getItem(PERSONAL_ACCESS_STORAGE_KEY) === "true";
 }
 
 function isManagementUnlocked() {
@@ -1722,30 +1726,6 @@ function showAccessDialog({ title, message, validate, unavailableMessage }) {
   });
 }
 
-async function requestPersonalAccess() {
-  if (isPersonalUnlocked()) return true;
-
-  const unlocked = await showAccessDialog({
-    title: "Personal Records",
-    message: "Enter your Personal password to continue.",
-    unavailableMessage: "Personal lock is unavailable in this browser session.",
-    validate: async (value) => await sha256Text(value) === PERSONAL_ACCESS_HASH
-  });
-
-  if (unlocked) sessionStorage.setItem(PERSONAL_ACCESS_STORAGE_KEY, "true");
-  return unlocked;
-}
-
-function lockPersonalAccess() {
-  sessionStorage.removeItem(PERSONAL_ACCESS_STORAGE_KEY);
-
-  if (PERSONAL_VIEW_IDS.has(location.hash.replace("#", ""))) {
-    location.hash = "#dashboard";
-  }
-
-  window.alert("Personal records have been locked.");
-}
-
 async function requestManagementAccess() {
   return true;
 }
@@ -1766,28 +1746,12 @@ function setupNavigation() {
     const requestedId = (location.hash || "#dashboard").replace("#", "");
     let target = document.getElementById(requestedId) ? requestedId : "dashboard";
 
-    const leavingPersonal =
-      PERSONAL_VIEW_IDS.has(currentActiveView) &&
-      !PERSONAL_VIEW_IDS.has(target);
-
-    if (leavingPersonal) {
-      sessionStorage.removeItem(PERSONAL_ACCESS_STORAGE_KEY);
-    }
     const leavingManagement =
       MANAGEMENT_VIEW_IDS.has(currentActiveView) &&
       !MANAGEMENT_VIEW_IDS.has(target);
 
     if (leavingManagement) {
       sessionStorage.removeItem(MANAGEMENT_ACCESS_STORAGE_KEY);
-    }
-
-    if (PERSONAL_VIEW_IDS.has(target) && !(await requestPersonalAccess())) {
-      target = "dashboard";
-
-      if (location.hash !== "#dashboard") {
-        location.hash = "#dashboard";
-        return;
-      }
     }
 
     if (MANAGEMENT_VIEW_IDS.has(target) && !(await requestManagementAccess())) {
@@ -5861,17 +5825,22 @@ async function uploadRecordAttachment(id, file) {
 }
 
 async function syncPendingRecordAttachments() {
-  if (!cloudSync.enabled) return;
+  if (!cloudSync.enabled) return 0;
   let changed = false;
+  let failed = 0;
   for (const record of state.records || []) {
     if (!record.attachmentId || record.attachmentUrl?.startsWith(CLOUD_FILE_ENDPOINT)) continue;
     const blob = await loadAttachmentBlob(record.attachmentId).catch(() => null);
-    if (!blob) continue;
+    if (!blob) {
+      failed += 1;
+      continue;
+    }
     const file = new File([blob], record.fileName || "attachment", { type: blob.type || "application/octet-stream" });
     try {
       record.attachmentUrl = await uploadRecordAttachment(record.attachmentId, file);
       changed = true;
     } catch (error) {
+      failed += 1;
       console.warn("A local attachment is waiting for its next cloud upload.", error);
     }
   }
@@ -5879,6 +5848,7 @@ async function syncPendingRecordAttachments() {
     saveState();
     await syncCloudSave(true);
   }
+  return failed;
 }
 
 function deleteHostedAttachment(id) {

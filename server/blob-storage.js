@@ -35,7 +35,7 @@ async function putPrivate(pathname, body, contentType) {
 async function getPrivate(pathname) {
   const token = requireBlobToken();
   const { get } = await blobSdk();
-  const result = await get(pathname, { access: "private", token });
+  const result = await get(pathname, { access: "private", token, useCache: false });
   if (!result || result.statusCode === 404) return null;
   if (result.statusCode && result.statusCode >= 400) {
     throw new Error(`Blob read failed: ${result.statusCode}`);
@@ -44,7 +44,7 @@ async function getPrivate(pathname) {
   const blobResponse = stream instanceof Response ? stream : new Response(stream);
   return {
     buffer: Buffer.from(await blobResponse.arrayBuffer()),
-    contentType: result.contentType || blobResponse.headers.get("content-type") || "application/octet-stream"
+    contentType: result.blob?.contentType || result.contentType || result.headers?.get("content-type") || blobResponse.headers.get("content-type") || "application/octet-stream"
   };
 }
 
