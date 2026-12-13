@@ -20,13 +20,14 @@ function requireBlobToken() {
   return token;
 }
 
-async function putPrivate(pathname, body, contentType) {
+async function putPrivate(pathname, body, contentType, options = {}) {
   const token = requireBlobToken();
   const { put } = await blobSdk();
   return put(pathname, body, {
     access: "private",
     addRandomSuffix: false,
-    allowOverwrite: true,
+    allowOverwrite: options.allowOverwrite !== false,
+    ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
     contentType,
     token
   });
@@ -44,6 +45,7 @@ async function getPrivate(pathname) {
   const blobResponse = stream instanceof Response ? stream : new Response(stream);
   return {
     buffer: Buffer.from(await blobResponse.arrayBuffer()),
+    etag: result.blob?.etag || result.headers?.get("etag") || "",
     contentType: result.blob?.contentType || result.contentType || result.headers?.get("content-type") || blobResponse.headers.get("content-type") || "application/octet-stream"
   };
 }

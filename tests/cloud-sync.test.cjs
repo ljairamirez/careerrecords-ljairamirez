@@ -3,12 +3,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const sync = require("../sync-state");
 
 const root = path.join(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "script.js"), "utf8").replace(/\r\n/g, "\n");
 
 function clientScope(names, values = {}) {
-  const scope = vm.createContext(values);
+  const scope = vm.createContext({ AbortSignal, ...values });
   for (const name of names) {
     const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, "m"));
     assert(start >= 0, name);
@@ -22,9 +23,9 @@ function clientScope(names, values = {}) {
 function apiHandler(saved, writes) {
   const scope = {
     module: { exports: {} }, Buffer,
-    require: () => ({
+    require: (name) => name.startsWith("node:") ? require(name) : name.includes("sync-state") ? sync : ({
       STATE_PATH: "salary-sheet/state.json",
-      getPrivate: async () => saved && { buffer: Buffer.from(JSON.stringify(saved)) },
+      getPrivate: async () => saved && { buffer: Buffer.from(JSON.stringify(saved)), etag: "v1" },
       putPrivate: async (key, value) => writes.push(JSON.parse(value))
     })
   };
@@ -59,7 +60,8 @@ test("sync freshness follows the edit date, not the upload date", () => {
 
 test("startup preserves edits made while the cloud read is in flight", async () => {
   let saved;
-  const scope = clientScope(["initializeCloudSync"], {
+  const scope = clientScope(["initializeCloudSync", "acceptCloudState", "persistCloudState"], {
+    ...sync, structuredClone, scheduleCloudRetry() {}, CLOUD_BASE_KEY: "base",
     state: { sessions: ["local"] }, hadLocalStateAtStartup: false,
     cloudSync: { revision: 0 }, CLOUD_STATE_ENDPOINT: "/api/salary-state", STORAGE_KEY: "state",
     shouldUseCloudSync: () => true, setupCloudSaveLifecycle() {}, renderCloudStatus() {},
@@ -67,7 +69,7 @@ test("startup preserves edits made while the cloud read is in flight", async () 
     localStateShouldWinCloud: () => false, hydrateControls() {}, render() {},
     migrateLegacyRecordAttachments() {}, syncPendingRecordAttachments: async () => 0,
     removeLapsedOneTimeSchedules: () => false, startCloudRefresh() {},
-    localStorage: { setItem: (key, value) => { saved = JSON.parse(value); } },
+    localStorage: { getItem: () => null, setItem: (key, value) => { if (key === "state") saved = JSON.parse(value); } },
     window: { setTimeout() {} }, console: { warn() {} },
     fetch: async (url, options) => {
       assert.equal(options.cache, "no-store");
@@ -77,7 +79,7 @@ test("startup preserves edits made while the cloud read is in flight", async () 
     }
   });
   await scope.initializeCloudSync();
-  assert.deepEqual(saved.sessions, ["local", "new edit"]);
+  assert.deepEqual(saved.sessions, ["cloud", "new edit"]);
   assert.equal(scope.cloudSync.dirty, true);
 });
 
@@ -90,16 +92,18 @@ test("cloud saves include every collection and retain data on conflict", async (
     records: [{ attachmentId: "file" }], cvSections: [{ id: "cv" }], deletedScheduleIds: ["deleted"]
   };
   const scope = clientScope(["cloudResponseError", "syncCloudSave"], {
-    state, cloudSync: { enabled: true, revision: 1, dirty: true },
+    ...sync, TextEncoder, scheduleCloudRetry() {},
+    state, cloudSync: { enabled: true, ready: true, baseState: {}, revision: 1, dirty: true },
     CLOUD_STATE_ENDPOINT: "/api/salary-state", structuredClone,
     renderCloudStatus() {}, console: { warn() {} }, window: { setTimeout() {} },
     fetch: async (url, options) => {
-      posted = JSON.parse(options.body).state;
-      return { ok: false, status: 409, json: async () => ({ error: "Newer cloud records exist." }) };
+      posted = sync.applyChanges({}, JSON.parse(options.body).changes).state;
+      return { ok: false, status: 409, json: async () => ({ code: "SYNC_CONFLICT", state: {}, error: "Newer cloud records exist." }) };
     }
   });
   await scope.syncCloudSave();
-  assert.deepEqual(posted, state);
+  const { localUpdatedAt, ...content } = state;
+  assert.deepEqual(posted, content);
   assert.equal(scope.state, state);
   assert.equal(scope.cloudSync.dirty, true);
   assert.equal(scope.cloudSync.error, "Newer cloud records exist.");
@@ -146,21 +150,24 @@ test("API rejects stale or undated uploads without overwriting newer records", a
   }
 });
 
-test("API accepts and preserves the complete latest browser snapshot", async () => {
+test("API accepts individual edits and preserves unrelated cloud records", async () => {
   const writes = [];
-  const handler = apiHandler({ state: { localUpdatedAt: "2026-12-01T12:00:00Z" } }, writes);
+  const before = { localUpdatedAt: "2026-12-01T12:00:00Z", unrelated: "keep" };
+  const handler = apiHandler({ state: before }, writes);
   const state = { localUpdatedAt: "2026-12-10T12:00:00Z", sessions: [{ id: "one" }], personalSessions: [], management: { bills: [] }, records: [], schedules: [] };
   const res = response();
-  await handler({ method: "POST", body: { state } }, res);
+  await handler({ method: "POST", body: { protocol: 2, changes: sync.diffState({}, state) } }, res);
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(writes[0].state, state);
+  assert.deepEqual(writes[0].state.sessions, state.sessions);
+  assert.deepEqual(writes[0].state.management, state.management);
+  assert.equal(writes[0].state.unrelated, "keep");
 });
 
 test("API does not overwrite state if its latest cloud read fails", async () => {
-  const scope = { module: { exports: {} }, require: () => ({ getPrivate: async () => { throw new Error("storage offline"); } }) };
+  const scope = { module: { exports: {} }, require: (name) => name.startsWith("node:") ? require(name) : name.includes("sync-state") ? sync : ({ getPrivate: async () => { throw new Error("storage offline"); } }) };
   vm.runInNewContext(fs.readFileSync(path.join(root, "api/salary-state.js"), "utf8"), scope);
   const res = response();
-  await scope.module.exports({ method: "POST", body: { state: {} } }, res);
+  await scope.module.exports({ method: "POST", body: { protocol: 2, changes: [] } }, res);
   assert.equal(res.statusCode, 500);
 });
 

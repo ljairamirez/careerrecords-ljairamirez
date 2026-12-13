@@ -1,4 +1,6 @@
 const STORAGE_KEY = "salary-sheet-state-v5";
+const CLOUD_BASE_KEY = `${STORAGE_KEY}-cloud-base`;
+const { diffState, applyChanges, resolveWithLocal } = window.SalarySheetSync;
 const CLOUD_STATE_ENDPOINT = "/api/salary-state";
 const CLOUD_FILE_ENDPOINT = "/api/record-file";
 const CLOUD_SYNC_DEBOUNCE_MS = 250;
@@ -914,7 +916,11 @@ let cloudSync = {
   timer: null,
   saveQueued: false,
   revision: 0,
-  lastSavedRevision: 0
+  lastSavedRevision: 0,
+  baseState: null,
+  ready: false,
+  retryAttempt: 0,
+  conflictState: null
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -1315,6 +1321,46 @@ function saveState() {
   queueCloudSave();
 }
 
+function persistCloudState() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  localStorage.setItem(CLOUD_BASE_KEY, JSON.stringify(cloudSync.baseState));
+}
+
+function acceptCloudState(payload, changes = [], preferLocal = false) {
+  const merged = applyChanges(payload.state, changes, preferLocal);
+  if (merged.unresolved.length || (merged.conflicts.length && !preferLocal)) {
+    cloudSync.conflictState = payload.state;
+    cloudSync.error = "Another device changed the same field. Both copies are saved; open Sync Now to resolve it";
+    cloudSync.dirty = true;
+    return false;
+  }
+  cloudSync.baseState = structuredClone(payload.state);
+  state = migrateState(merged.state);
+  consumePendingStateMigration(state);
+  cloudSync.lastSavedAt = payload.updatedAt || "";
+  cloudSync.lastCloudVersion = payload.revision || payload.updatedAt || "";
+  cloudSync.conflictState = null;
+  cloudSync.dirty = diffState(cloudSync.baseState, state).length > 0;
+  persistCloudState();
+  hydrateControls();
+  render();
+  return true;
+}
+
+function scheduleCloudRetry() {
+  clearTimeout(cloudSync.retryTimer);
+  if (cloudSync.conflictState) return;
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(cloudSync.retryAttempt++, 5));
+  cloudSync.retryTimer = window.setTimeout(resumeCloudSync, delay);
+}
+
+function resumeCloudSync() {
+  if (!cloudSync.enabled || cloudSync.loading || cloudSync.saving || navigator.onLine === false) return;
+  if (!cloudSync.ready) return initializeCloudSync();
+  if (cloudSync.conflictState) return;
+  return cloudSync.dirty ? syncCloudSave() : refreshCloudState();
+}
+
 function shouldUseCloudSync() {
   return location.protocol.startsWith("http") &&
     !["localhost", "127.0.0.1", ""].includes(location.hostname);
@@ -1340,54 +1386,41 @@ async function initializeCloudSync() {
   renderCloudStatus();
 
   try {
-    const startupRevision = cloudSync.revision;
+    const startupState = structuredClone(state);
+    if (!cloudSync.baseState) {
+      try { cloudSync.baseState = JSON.parse(localStorage.getItem(CLOUD_BASE_KEY) || "null"); }
+      catch (error) { console.warn("Cloud baseline unavailable.", error); }
+    }
     const response = await fetch(CLOUD_STATE_ENDPOINT, {
       headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(20000),
       cache: "no-store"
     });
     if (!response.ok) throw new Error(await cloudResponseError(response, "Cloud sync failed"));
     const payload = await response.json();
     if (payload?.state) {
-      const remoteState = migrateState(payload.state);
-      const remoteStateMigration = consumePendingStateMigration(remoteState);
-      cloudSync.lastSavedAt = payload.updatedAt || "";
-
-      if (cloudSync.revision !== startupRevision ||
-          (hadLocalStateAtStartup && localStateShouldWinCloud(state, payload))) {
-        state = migrateState(state);
-        consumePendingStateMigration(state);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        cloudSync.dirty = true;
-        cloudSync.saveQueued = true;
-      } else {
-        state = remoteState;
-        const cleanedOneTimeSchedules = removeLapsedOneTimeSchedules(new Date(), false);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        cloudSync.dirty = cleanedOneTimeSchedules || remoteStateMigration;
-        cloudSync.saveQueued = cleanedOneTimeSchedules || remoteStateMigration;
+      const base = cloudSync.baseState ||
+        (hadLocalStateAtStartup && localStateShouldWinCloud(startupState, payload) ? payload.state : startupState);
+      const changes = diffState(base, state);
+      if (!cloudSync.baseState && hadLocalStateAtStartup) {
+        localStorage.setItem(`${STORAGE_KEY}-before-sync-upgrade`, JSON.stringify(state));
       }
-
-      hydrateControls();
-      render();
-      migrateLegacyRecordAttachments();
+      acceptCloudState(payload, changes);
     } else {
-      const localStateMigration = consumePendingStateMigration(state);
-      if (hadLocalStateAtStartup || localStateMigration) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        cloudSync.dirty = true;
-        cloudSync.saveQueued = true;
-      } else {
-        cloudSync.error = "No cloud data found";
-      }
+      cloudSync.baseState = {};
+      cloudSync.dirty = true;
     }
+    cloudSync.ready = true;
+    cloudSync.retryAttempt = 0;
     await syncPendingRecordAttachments();
   } catch (error) {
     cloudSync.error = error.message || "Cloud sync unavailable";
     console.warn("Cloud sync unavailable.", error);
+    scheduleCloudRetry();
   } finally {
     cloudSync.loading = false;
 
-    if (cloudSync.saveQueued) {
+    if (cloudSync.ready && !cloudSync.conflictState && (cloudSync.saveQueued || cloudSync.dirty)) {
       cloudSync.saveQueued = false;
       window.setTimeout(() => syncCloudSave(), 0);
     }
@@ -1410,7 +1443,7 @@ function remotePayloadUpdatedAtValue(payload) {
 function localStateShouldWinCloud(localState, payload) {
   const localTime = stateUpdatedAtValue(localState);
   const remoteTime = remotePayloadUpdatedAtValue(payload);
-  return Boolean(localTime && localTime > remoteTime + 1000);
+  return Boolean(localTime && localTime > remoteTime);
 }
 
 function cloudPayloadIsNewerThanLocal(payload, localState = state) {
@@ -1438,7 +1471,7 @@ function queueCloudSave() {
 
   clearTimeout(cloudSync.timer);
 
-  if (cloudSync.loading) {
+  if (cloudSync.loading || cloudSync.conflictState) {
     renderCloudStatus();
     return;
   }
@@ -1462,9 +1495,12 @@ async function syncCloudSave(force = false) {
     cloudSync.saveQueued = true;
     return;
   }
+  if (cloudSync.conflictState) return;
+  if (!cloudSync.ready) return initializeCloudSync();
 
   const revisionBeingSaved = cloudSync.revision;
   const stateSnapshot = structuredClone(state);
+  const changes = diffState(cloudSync.baseState || {}, stateSnapshot);
 
   cloudSync.saving = true;
   cloudSync.error = "";
@@ -1472,28 +1508,38 @@ async function syncCloudSave(force = false) {
   renderCloudStatus();
 
   try {
+    const body = JSON.stringify({ protocol: 2, changes });
     const response = await fetch(CLOUD_STATE_ENDPOINT, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json"
       },
-      body: JSON.stringify({ state: stateSnapshot })
+      body,
+      signal: AbortSignal.timeout(20000),
+      keepalive: new TextEncoder().encode(body).length < 60000
     });
 
     if (!response.ok) {
-      throw new Error(await cloudResponseError(response, "Cloud save failed"));
+      const failure = await response.json().catch(() => ({}));
+      if (failure.code === "SYNC_CONFLICT") cloudSync.conflictState = failure.state;
+      throw new Error(failure.error || `Cloud save failed: ${response.status}`);
     }
 
     const payload = await response.json();
 
-    cloudSync.lastSavedAt = payload.updatedAt || new Date().toISOString();
+    if (!payload.state) throw new Error("Cloud did not confirm your saved records");
+    const inFlightChanges = diffState(stateSnapshot, state);
+    if (!acceptCloudState(payload, inFlightChanges)) throw new Error(cloudSync.error);
     cloudSync.lastSavedRevision = revisionBeingSaved;
-    cloudSync.dirty = cloudSync.revision > revisionBeingSaved;
+    cloudSync.error = "";
+    cloudSync.retryAttempt = 0;
+    clearTimeout(cloudSync.retryTimer);
   } catch (error) {
     cloudSync.dirty = true;
     cloudSync.error = error.message || "Cloud save failed";
     console.warn("Cloud save failed.", error);
+    scheduleCloudRetry();
   } finally {
     cloudSync.saving = false;
 
@@ -1501,10 +1547,10 @@ async function syncCloudSave(force = false) {
       If the user added/edited something while this save was running,
       send the newer state immediately after this request ends.
     */
-    if (
+    if (!cloudSync.error && !cloudSync.conflictState && (
       cloudSync.saveQueued ||
-      cloudSync.revision > revisionBeingSaved
-    ) {
+      cloudSync.revision > revisionBeingSaved || cloudSync.dirty
+    )) {
       cloudSync.dirty = true;
       cloudSync.saveQueued = false;
       window.setTimeout(() => syncCloudSave(), 0);
@@ -1525,6 +1571,9 @@ function setupCloudSaveLifecycle() {
   };
 
   window.addEventListener("pagehide", flush);
+  window.addEventListener("online", resumeCloudSync);
+  window.addEventListener("pageshow", resumeCloudSync);
+  window.addEventListener("offline", renderCloudStatus);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) flush();
   });
@@ -1532,10 +1581,10 @@ function setupCloudSaveLifecycle() {
 function startCloudRefresh() {
   if (!cloudSync.enabled || cloudSync.refreshStarted) return;
   cloudSync.refreshStarted = true;
-  cloudSync.refreshTimer = window.setInterval(refreshCloudState, CLOUD_REFRESH_MS);
-  window.addEventListener("focus", refreshCloudState);
+  cloudSync.refreshTimer = window.setInterval(resumeCloudSync, CLOUD_REFRESH_MS);
+  window.addEventListener("focus", resumeCloudSync);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshCloudState();
+    if (!document.hidden) resumeCloudSync();
   });
 }
 
@@ -1545,27 +1594,16 @@ async function refreshCloudState() {
   try {
     const response = await fetch(CLOUD_STATE_ENDPOINT, {
       headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(20000),
       cache: "no-store"
     });
     if (!response.ok) throw new Error(await cloudResponseError(response, "Cloud refresh failed"));
     const payload = await response.json();
-    if (!payload?.state || !payload.updatedAt || payload.updatedAt === cloudSync.lastSavedAt) return;
+    if (!payload?.state || (payload.revision || payload.updatedAt) === cloudSync.lastCloudVersion) return;
     if (cloudSync.loading || cloudSync.saving || cloudSync.dirty || cloudSync.revision !== refreshRevision || document.hidden) return;
-    if (!cloudPayloadIsNewerThanLocal(payload)) {
-      const localTime = stateUpdatedAtValue(state);
-      const remoteTime = remotePayloadUpdatedAtValue(payload);
-      if (localTime && remoteTime && localTime > remoteTime + 1000) queueCloudSave();
-      return;
-    }
-    state = migrateState(payload.state);
-    const pendingStateMigration = consumePendingStateMigration(state);
-    const cleanedOneTimeSchedules = removeLapsedOneTimeSchedules(new Date(), false);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    cloudSync.lastSavedAt = payload.updatedAt;
+    acceptCloudState(payload);
     cloudSync.error = "";
-    hydrateControls();
-    render();
-    if (cleanedOneTimeSchedules || pendingStateMigration) saveState();
+    if (cloudSync.dirty) queueCloudSave();
     renderCloudStatus();
   } catch (error) {
     cloudSync.error = error.message || "Cloud refresh failed";
@@ -1588,6 +1626,14 @@ async function syncCloudNow() {
     return;
   }
   try {
+    if (cloudSync.conflictState) {
+      if (!window.confirm("Another device changed the same record. Keep this browser's edits for conflicting fields and restore any locally edited records deleted elsewhere? Cancel keeps both copies untouched.")) return;
+      localStorage.setItem(`${STORAGE_KEY}-conflict-backup`, JSON.stringify(state));
+      const changes = diffState(cloudSync.baseState || {}, state);
+      const resolved = resolveWithLocal(cloudSync.conflictState, changes, state);
+      if (!acceptCloudState({ state: cloudSync.conflictState }, diffState(cloudSync.conflictState, resolved.state), true)) return;
+      cloudSync.error = "";
+    }
     await migrateLegacyRecordAttachments();
     const failedAttachments = await syncPendingRecordAttachments();
     await syncCloudSave(true);
@@ -1602,6 +1648,14 @@ async function syncCloudNow() {
 }
 
 function renderCloudStatus() {
+  const indicator = $("#cloudSyncIndicator");
+  if (indicator) {
+    indicator.textContent = !cloudSync.enabled ? "Saved on device" : cloudSync.conflictState ? "Resolve sync" :
+      navigator.onLine === false ? "Offline - saved on device" : cloudSync.loading || cloudSync.saving ? "Syncing" :
+      cloudSync.dirty || cloudSync.error ? "Waiting to sync" : "Synced";
+    indicator.dataset.pending = String(Boolean(cloudSync.dirty || cloudSync.error));
+    indicator.title = cloudSync.error || (cloudSync.lastSavedAt ? `Cloud saved ${formatDateTime(cloudSync.lastSavedAt)}` : "Sync status");
+  }
   const status = $("#cloudSyncStatus");
   const button = $("#syncCloudNow");
   if (!status || !button) return;
@@ -1623,7 +1677,7 @@ function renderCloudStatus() {
   }
   if (cloudSync.error) {
     status.textContent = `${cloudSync.error}. Browser backup is still saved.`;
-    button.textContent = "Retry Sync";
+    button.textContent = cloudSync.conflictState ? "Resolve Sync" : "Retry Sync";
     return;
   }
   status.textContent = cloudSync.lastSavedAt
