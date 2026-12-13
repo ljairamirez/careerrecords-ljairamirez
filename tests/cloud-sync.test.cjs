@@ -61,7 +61,7 @@ test("sync freshness follows the edit date, not the upload date", () => {
 test("startup preserves edits made while the cloud read is in flight", async () => {
   let saved;
   const scope = clientScope(["initializeCloudSync", "acceptCloudState", "persistCloudState"], {
-    ...sync, structuredClone, scheduleCloudRetry() {}, CLOUD_BASE_KEY: "base",
+    ...sync, structuredClone, scheduleCloudRetry() {}, CLOUD_BASE_KEY: "base", CLOUD_REVIEW_KEY: "review",
     state: { sessions: ["local"] }, hadLocalStateAtStartup: false,
     cloudSync: { revision: 0 }, CLOUD_STATE_ENDPOINT: "/api/salary-state", STORAGE_KEY: "state",
     shouldUseCloudSync: () => true, setupCloudSaveLifecycle() {}, renderCloudStatus() {},
@@ -92,7 +92,7 @@ test("cloud saves include every collection and retain data on conflict", async (
     records: [{ attachmentId: "file" }], cvSections: [{ id: "cv" }], deletedScheduleIds: ["deleted"]
   };
   const scope = clientScope(["cloudResponseError", "syncCloudSave"], {
-    ...sync, TextEncoder, scheduleCloudRetry() {},
+    ...sync, TextEncoder, scheduleCloudRetry() {}, CLOUD_REVIEW_KEY: "review", localStorage: { setItem() {} },
     state, cloudSync: { enabled: true, ready: true, baseState: {}, revision: 1, dirty: true },
     CLOUD_STATE_ENDPOINT: "/api/salary-state", structuredClone,
     renderCloudStatus() {}, console: { warn() {} }, window: { setTimeout() {} },
@@ -188,4 +188,20 @@ test("private reads bypass stale blob caches and preserve content type", async (
   assert.equal(options.useCache, false);
   assert.equal(result.buffer.toString(), "latest");
   assert.equal(result.contentType, "application/pdf");
+});
+
+test("conditional writes use the storage HEAD version before reading the body", async () => {
+  const calls = [];
+  const scope = {
+    module: { exports: {} }, process: { env: { BLOB_READ_WRITE_TOKEN: "test-only" } }, Buffer, Response,
+    sdk: {
+      head: async () => { calls.push("head"); return { etag: "storage-version" }; },
+      get: async () => { calls.push("get"); return { statusCode: 200, stream: new Response("latest").body, blob: { etag: '"delivery-version"' } }; }
+    }
+  };
+  const code = fs.readFileSync(path.join(root, "server/blob-storage.js"), "utf8").replace('return import("@vercel/blob");', "return sdk;");
+  vm.runInNewContext(code, scope);
+  const result = await scope.module.exports.getPrivate("salary-sheet/state.json", { forUpdate: true });
+  assert.deepEqual(calls, ["head", "get"]);
+  assert.equal(result.etag, "storage-version");
 });

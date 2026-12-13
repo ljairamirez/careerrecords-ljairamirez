@@ -1,6 +1,7 @@
 const STORAGE_KEY = "salary-sheet-state-v5";
 const CLOUD_BASE_KEY = `${STORAGE_KEY}-cloud-base`;
-const { diffState, applyChanges, resolveWithLocal } = window.SalarySheetSync;
+const CLOUD_REVIEW_KEY = `${STORAGE_KEY}-sync-review`;
+const { diffState, applyChanges, resolveWithLocal, legacyUpgradeChanges } = window.SalarySheetSync;
 const CLOUD_STATE_ENDPOINT = "/api/salary-state";
 const CLOUD_FILE_ENDPOINT = "/api/record-file";
 const CLOUD_SYNC_DEBOUNCE_MS = 250;
@@ -1330,6 +1331,7 @@ function acceptCloudState(payload, changes = [], preferLocal = false) {
   const merged = applyChanges(payload.state, changes, preferLocal);
   if (merged.unresolved.length || (merged.conflicts.length && !preferLocal)) {
     cloudSync.conflictState = payload.state;
+    localStorage.setItem(CLOUD_REVIEW_KEY, "true");
     cloudSync.error = "Another device changed the same field. Both copies are saved; open Sync Now to resolve it";
     cloudSync.dirty = true;
     return false;
@@ -1399,13 +1401,21 @@ async function initializeCloudSync() {
     if (!response.ok) throw new Error(await cloudResponseError(response, "Cloud sync failed"));
     const payload = await response.json();
     if (payload?.state) {
-      const base = cloudSync.baseState ||
-        (hadLocalStateAtStartup && localStateShouldWinCloud(startupState, payload) ? payload.state : startupState);
-      const changes = diffState(base, state);
+      const upgradingLocalEdits = !cloudSync.baseState && hadLocalStateAtStartup && localStateShouldWinCloud(startupState, payload);
+      const changes = upgradingLocalEdits ? legacyUpgradeChanges(payload.state, state) : diffState(cloudSync.baseState || startupState, state);
+      const reviewUpgrade = upgradingLocalEdits && changes.some((change) => change.hasBefore && change.hasAfter &&
+        ["sessions", "schedules", "personalSessions", "rates", "claimHistory", "records", "management", "cvSections"].includes(change.path[0]));
+      const needsReview = reviewUpgrade || localStorage.getItem(CLOUD_REVIEW_KEY) === "true";
       if (!cloudSync.baseState && hadLocalStateAtStartup) {
         localStorage.setItem(`${STORAGE_KEY}-before-sync-upgrade`, JSON.stringify(state));
       }
-      acceptCloudState(payload, changes);
+      acceptCloudState(payload, changes, needsReview);
+      if (needsReview) {
+        cloudSync.conflictState = payload.state;
+        cloudSync.dirty = true;
+        cloudSync.error = "Edits from two saved copies need review. Both copies are kept; open Sync Now to choose this browser's edits";
+        localStorage.setItem(CLOUD_REVIEW_KEY, "true");
+      }
     } else {
       cloudSync.baseState = {};
       cloudSync.dirty = true;
@@ -1522,7 +1532,10 @@ async function syncCloudSave(force = false) {
 
     if (!response.ok) {
       const failure = await response.json().catch(() => ({}));
-      if (failure.code === "SYNC_CONFLICT") cloudSync.conflictState = failure.state;
+      if (failure.code === "SYNC_CONFLICT") {
+        cloudSync.conflictState = failure.state;
+        localStorage.setItem(CLOUD_REVIEW_KEY, "true");
+      }
       throw new Error(failure.error || `Cloud save failed: ${response.status}`);
     }
 
@@ -1632,6 +1645,7 @@ async function syncCloudNow() {
       const changes = diffState(cloudSync.baseState || {}, state);
       const resolved = resolveWithLocal(cloudSync.conflictState, changes, state);
       if (!acceptCloudState({ state: cloudSync.conflictState }, diffState(cloudSync.conflictState, resolved.state), true)) return;
+      localStorage.removeItem(CLOUD_REVIEW_KEY);
       cloudSync.error = "";
     }
     await migrateLegacyRecordAttachments();

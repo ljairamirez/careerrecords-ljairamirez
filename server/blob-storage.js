@@ -33,9 +33,19 @@ async function putPrivate(pathname, body, contentType, options = {}) {
   });
 }
 
-async function getPrivate(pathname) {
+async function getPrivate(pathname, options = {}) {
   const token = requireBlobToken();
-  const { get } = await blobSdk();
+  const { get, head } = await blobSdk();
+  let storageEtag = "";
+  if (options.forUpdate) {
+    try {
+      // Read the storage version before the body; a racing write then fails ifMatch safely.
+      storageEtag = (await head(pathname, { token })).etag;
+    } catch (error) {
+      if (error.name === "BlobNotFoundError") return null;
+      throw error;
+    }
+  }
   const result = await get(pathname, { access: "private", token, useCache: false });
   if (!result || result.statusCode === 404) return null;
   if (result.statusCode && result.statusCode >= 400) {
@@ -45,7 +55,7 @@ async function getPrivate(pathname) {
   const blobResponse = stream instanceof Response ? stream : new Response(stream);
   return {
     buffer: Buffer.from(await blobResponse.arrayBuffer()),
-    etag: result.blob?.etag || result.headers?.get("etag") || "",
+    etag: storageEtag || result.blob?.etag || result.headers?.get("etag") || "",
     contentType: result.blob?.contentType || result.contentType || result.headers?.get("content-type") || blobResponse.headers.get("content-type") || "application/octet-stream"
   };
 }

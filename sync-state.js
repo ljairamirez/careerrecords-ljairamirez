@@ -62,6 +62,15 @@
         : object(part) && [null, "id", "key"].includes(part.key) && ["string", "number"].includes(typeof part.value)));
   }
 
+  function legacyUpgradeChanges(remote, local) {
+    return diffState(remote, local).filter((change) => {
+      if (change.hasAfter) return true;
+      const deletedKey = { sessions: "deletedSessionIds", schedules: "deletedScheduleIds" }[change.path[0]];
+      const row = change.path[1];
+      return Boolean(deletedKey && row?.key === "id" && local[deletedKey]?.includes(row.value));
+    });
+  }
+
   function applyChanges(current, changes, preferLocal = false) {
     if (!validateChanges(changes)) throw new Error("Invalid sync changes.");
     const state = clone(current || {});
@@ -131,5 +140,5 @@
     return applyChanges(restored, changes, true);
   }
 
-  return { diffState, applyChanges, validateChanges, resolveWithLocal };
+  return { diffState, applyChanges, validateChanges, resolveWithLocal, legacyUpgradeChanges };
 });

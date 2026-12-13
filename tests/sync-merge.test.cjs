@@ -3,7 +3,7 @@ const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { diffState, applyChanges, validateChanges, resolveWithLocal } = require("../sync-state");
+const { diffState, applyChanges, validateChanges, resolveWithLocal, legacyUpgradeChanges } = require("../sync-state");
 
 const initial = () => ({
   sessions: [{ id: "a", rate: 400, notes: "original" }],
@@ -92,6 +92,17 @@ test("unsafe paths and whole-state replacements are rejected", () => {
 
 test("optional undefined fields do not cause endless migration uploads", () => {
   assert.deepEqual(diffState({ sessions: [{ id: "a" }] }, { sessions: [{ id: "a", optional: undefined }] }), []);
+});
+
+test("the first upgrade cannot treat missing remote logs as intentional deletions", () => {
+  const remote = initial();
+  remote.sessions.push({ id: "new-from-phone", rate: 450 });
+  const oldBrowser = initial();
+  oldBrowser.sessions.push({ id: "unsent-local", rate: 400 });
+  const result = applyChanges(remote, legacyUpgradeChanges(remote, oldBrowser));
+  assert.equal(result.conflicts.length, 0);
+  assert(result.state.sessions.some((row) => row.id === "new-from-phone"));
+  assert(result.state.sessions.some((row) => row.id === "unsent-local"));
 });
 
 test("only explicit conflict resolution restores an edited record deleted elsewhere", () => {

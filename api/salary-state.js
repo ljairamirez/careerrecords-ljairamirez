@@ -24,7 +24,7 @@ module.exports = async function handler(request, response) {
 
     // A simultaneous phone/desktop save must re-read and merge, never blindly overwrite.
     for (let attempt = 0; attempt < 5; attempt++) {
-      const saved = await getPrivate(STATE_PATH);
+      const saved = await getPrivate(STATE_PATH, { forUpdate: true });
       const previous = saved ? JSON.parse(saved.buffer.toString("utf8")) : { state: {} };
       const merged = applyChanges(previous.state, body.changes);
       if (merged.conflicts.length) {
